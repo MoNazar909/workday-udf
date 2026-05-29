@@ -1,6 +1,6 @@
 package com.standardinsurance.eoi.flink.udf;
 
-import org.apache.flink.table.functions.TableFunction;
+import org.apache.flink.table.functions.ScalarFunction;
 import org.apache.flink.table.annotation.DataTypeHint;
 import org.apache.flink.table.annotation.FunctionHint;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -12,20 +12,22 @@ import org.slf4j.LoggerFactory;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Confluent Cloud Flink Table UDF (UDTF): workdayeoidataconversion
+ * Confluent Cloud Flink Scalar UDF: workdayeoidataconversion
  *
  * Converts a nested EOI event JSON string into one Workday
  * Put_Evidence_of_Insurability_Request SOAP XML payload per
  * employer/employee/coverage combination found in the event.
  *
- * A single input row may produce N output rows — one per coverage.
+ * Returns ARRAY<STRING> — one JSON string per coverage.
+ * The calling SQL uses CROSS JOIN UNNEST(...) to expand the array into rows.
  *
  * Field extraction and mapping is delegated to {@link WorkdayFieldMapper}.
  *
- * Each collected row is a JSON string:
+ * Each array element is a JSON string:
  *
  * Success:
  * {
@@ -45,11 +47,14 @@ import java.util.List;
  *   "targetBentechPayload": null
  * }
  *
- * Always emits at least one row — failures emit a single error envelope so the
- * DLQ SQL filter can route them correctly.
+ * Always returns at least one element — failures return a single-element array
+ * containing an error envelope so the DLQ SQL filter can route them correctly.
  */
-@FunctionHint(output = @DataTypeHint("STRING"))
-public class WorkdayEOIDataConversionUDF extends TableFunction<String> {
+@FunctionHint(
+    input  = @DataTypeHint("STRING"),
+    output = @DataTypeHint("ARRAY<STRING NOT NULL>")
+)
+public class WorkdayEOIDataConversionUDF extends ScalarFunction {
 
     private static final Logger LOG = LoggerFactory.getLogger(WorkdayEOIDataConversionUDF.class);
 
@@ -61,16 +66,15 @@ public class WorkdayEOIDataConversionUDF extends TableFunction<String> {
     private transient long recordsProcessed = 0;
     private transient long recordsFailed    = 0;
 
-    public void eval(@DataTypeHint("STRING") String flattenedEventJson) {
+    public String[] eval(String flattenedEventJson) {
         recordsConsumed++;
 
         // --- Null / blank input -------------------------------------------
         if (flattenedEventJson == null || flattenedEventJson.isBlank()) {
             LOG.warn("[WorkdayDataConversion] Record #{}: null or empty input", recordsConsumed);
             recordsFailed++;
-            collect(buildErrorEnvelope(flattenedEventJson, "NULL_OR_BLANK_INPUT",
-                    "Input flattenedEvent is null or blank", null, null, null, null, null));
-            return;
+            return new String[]{buildErrorEnvelope(flattenedEventJson, "NULL_OR_BLANK_INPUT",
+                    "Input flattenedEvent is null or blank", null, null, null, null, null)};
         }
 
         // --- Parse JSON ---------------------------------------------------
@@ -80,10 +84,9 @@ public class WorkdayEOIDataConversionUDF extends TableFunction<String> {
         } catch (Exception parseEx) {
             recordsFailed++;
             LOG.error("[WorkdayDataConversion] Record #{}: unparseable JSON", recordsConsumed, parseEx);
-            collect(buildErrorEnvelope(flattenedEventJson, "UNPARSEABLE_JSON",
+            return new String[]{buildErrorEnvelope(flattenedEventJson, "UNPARSEABLE_JSON",
                     "Input is not valid JSON: " + parseEx.getMessage(),
-                    parseEx, null, null, null, null));
-            return;
+                    parseEx, null, null, null, null)};
         }
 
         // --- Map all employer/employee/coverage combos --------------------
@@ -97,12 +100,12 @@ public class WorkdayEOIDataConversionUDF extends TableFunction<String> {
             String correlationId = safeMetaStr(root, "correlationId");
             String groupId       = safeMetaStr(root, "groupId");
             String eventType     = safeMetaStr(root, "eventType");
-            collect(buildErrorEnvelope(flattenedEventJson, "JSON_TO_XML_TRANSFORM_FAILURE",
-                    mappingEx.getMessage(), mappingEx, correlationId, groupId, eventType, null));
-            return;
+            return new String[]{buildErrorEnvelope(flattenedEventJson, "JSON_TO_XML_TRANSFORM_FAILURE",
+                    mappingEx.getMessage(), mappingEx, correlationId, groupId, eventType, null)};
         }
 
-        // --- Emit one output row per coverage ----------------------------
+        // --- Build one result per coverage --------------------------------
+        List<String> results = new ArrayList<>(allFields.size());
         for (WorkdayFieldMapper.MappedFields fields : allFields) {
             try {
                 String soapXml = buildSoapXml(fields);
@@ -117,20 +120,22 @@ public class WorkdayEOIDataConversionUDF extends TableFunction<String> {
                 out.put("correlationId",        fields.correlationId);
 
                 recordsProcessed++;
-                LOG.info("[WorkdayDataConversion] Emitted coverage: correlationId={}, workerId={}, benefitPlanId={} — consumed={}, processed={}, failed={}",
+                LOG.info("[WorkdayDataConversion] Built coverage: correlationId={}, workerId={}, benefitPlanId={} — consumed={}, processed={}, failed={}",
                         fields.correlationId, fields.workerId, fields.benefitPlanId,
                         recordsConsumed, recordsProcessed, recordsFailed);
 
-                collect(out.toString());
+                results.add(out.toString());
 
             } catch (Exception e) {
                 recordsFailed++;
                 LOG.error("[WorkdayDataConversion] Record #{}: SOAP build failed for workerId={}, benefitPlanId={}",
                         recordsConsumed, fields.workerId, fields.benefitPlanId, e);
-                collect(buildErrorEnvelope(flattenedEventJson, "JSON_TO_XML_TRANSFORM_FAILURE",
+                results.add(buildErrorEnvelope(flattenedEventJson, "JSON_TO_XML_TRANSFORM_FAILURE",
                         e.getMessage(), e, fields.correlationId, fields.groupId, fields.eventType, fields.workerId));
             }
         }
+
+        return results.toArray(new String[0]);
     }
 
     // -------------------------------------------------------------------------
@@ -201,7 +206,6 @@ public class WorkdayEOIDataConversionUDF extends TableFunction<String> {
             return out.toString();
 
         } catch (Exception inner) {
-            // Last resort — return a minimal valid envelope
             return "{\"exception\":\"{\\\"error_code\\\":\\\"ENVELOPE_BUILD_FAILURE\\\"}\","
                  + "\"targetBentechPayload\":null}";
         }
