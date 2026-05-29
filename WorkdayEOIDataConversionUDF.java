@@ -1,7 +1,8 @@
 package com.standardinsurance.eoi.flink.udf;
 
-import org.apache.flink.table.functions.ScalarFunction;
+import org.apache.flink.table.functions.TableFunction;
 import org.apache.flink.table.annotation.DataTypeHint;
+import org.apache.flink.table.annotation.FunctionHint;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -11,19 +12,22 @@ import org.slf4j.LoggerFactory;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.time.Instant;
+import java.util.List;
 
 /**
- * Confluent Cloud Flink Scalar UDF: workdayeoidataconversion
+ * Confluent Cloud Flink Table UDF (UDTF): workdayeoidataconversion
  *
- * Converts a nested Avro-encoded EOI event JSON string into a
- * Workday Put_Evidence_of_Insurability_Request SOAP XML payload.
+ * Converts a nested EOI event JSON string into one Workday
+ * Put_Evidence_of_Insurability_Request SOAP XML payload per
+ * employer/employee/coverage combination found in the event.
+ *
+ * A single input row may produce N output rows — one per coverage.
  *
  * Field extraction and mapping is delegated to {@link WorkdayFieldMapper}.
  *
- * Input: flattenedEvent column from standard-eda-bentechdata-flink-workday
- *        (flink_common.avsc, Avro JSON encoding, camelCase)
+ * Each collected row is a JSON string:
  *
- * Return JSON shape on success:
+ * Success:
  * {
  *   "flattenedEvent":       "<original input string>",
  *   "exception":            null,
@@ -34,16 +38,18 @@ import java.time.Instant;
  *   "correlationId":        "abc123-xyz"
  * }
  *
- * Return JSON shape on failure (routed to DLQ):
+ * Failure (routed to DLQ):
  * {
  *   "flattenedEvent":       "<original input string>",
  *   "exception":            "{\"error_code\":\"...\", \"error_message\":\"...\", \"caused_by\":\"...\", ...}",
  *   "targetBentechPayload": null
  * }
  *
- * Returns null only on catastrophic failure (input is not parseable JSON at all).
+ * Always emits at least one row — failures emit a single error envelope so the
+ * DLQ SQL filter can route them correctly.
  */
-public class WorkdayEOIDataConversionUDF extends ScalarFunction {
+@FunctionHint(output = @DataTypeHint("STRING"))
+public class WorkdayEOIDataConversionUDF extends TableFunction<String> {
 
     private static final Logger LOG = LoggerFactory.getLogger(WorkdayEOIDataConversionUDF.class);
 
@@ -55,83 +61,74 @@ public class WorkdayEOIDataConversionUDF extends ScalarFunction {
     private transient long recordsProcessed = 0;
     private transient long recordsFailed    = 0;
 
-    @DataTypeHint("STRING")
-    public String eval(@DataTypeHint("STRING") String flattenedEventJson) {
+    public void eval(@DataTypeHint("STRING") String flattenedEventJson) {
         recordsConsumed++;
 
+        // --- Null / blank input -------------------------------------------
         if (flattenedEventJson == null || flattenedEventJson.isBlank()) {
-            LOG.warn("[WorkdayDataConversion] Record #{}: null or empty input — skipping", recordsConsumed);
+            LOG.warn("[WorkdayDataConversion] Record #{}: null or empty input", recordsConsumed);
             recordsFailed++;
-            return null;
+            collect(buildErrorEnvelope(flattenedEventJson, "NULL_OR_BLANK_INPUT",
+                    "Input flattenedEvent is null or blank", null, null, null, null, null));
+            return;
         }
 
-        // Parse once upfront; unparseable JSON is a catastrophic failure.
+        // --- Parse JSON ---------------------------------------------------
         JsonNode root;
         try {
             root = MAPPER.readTree(flattenedEventJson);
         } catch (Exception parseEx) {
             recordsFailed++;
-            LOG.error("[WorkdayDataConversion] Record #{}: unparseable JSON — consumed={}, processed={}, failed={}",
-                    recordsConsumed, recordsConsumed, recordsProcessed, recordsFailed, parseEx);
-            return null;
+            LOG.error("[WorkdayDataConversion] Record #{}: unparseable JSON", recordsConsumed, parseEx);
+            collect(buildErrorEnvelope(flattenedEventJson, "UNPARSEABLE_JSON",
+                    "Input is not valid JSON: " + parseEx.getMessage(),
+                    parseEx, null, null, null, null));
+            return;
         }
 
+        // --- Map all employer/employee/coverage combos --------------------
+        List<WorkdayFieldMapper.MappedFields> allFields;
         try {
-            WorkdayFieldMapper.MappedFields fields = WorkdayFieldMapper.map(root);
-
-            LOG.info("[WorkdayDataConversion] Processing #{}: correlationId={}, workerId={}, groupId={}",
-                    recordsConsumed, fields.correlationId, fields.workerId, fields.groupId);
-
-            String soapXml = buildSoapXml(fields);
-
-            ObjectNode out = MAPPER.createObjectNode();
-            out.put("flattenedEvent",       flattenedEventJson);
-            out.putNull("exception");
-            out.put("targetBentechPayload", soapXml);
-            out.put("targetBentech",        fields.targetBentech);
-            out.put("groupId",              fields.groupId);
-            out.put("eventType",            fields.eventType);
-            out.put("correlationId",        fields.correlationId);
-
-            recordsProcessed++;
-            LOG.info("[WorkdayDataConversion] Processed #{}: correlationId={} — consumed={}, processed={}, failed={}",
-                    recordsConsumed, fields.correlationId, recordsConsumed, recordsProcessed, recordsFailed);
-
-            return out.toString();
-
-        } catch (Exception e) {
+            allFields = WorkdayFieldMapper.mapAll(root);
+        } catch (Exception mappingEx) {
             recordsFailed++;
-            LOG.error("[WorkdayDataConversion] Failed #{}: {} — consumed={}, processed={}, failed={}",
-                    recordsConsumed, e.getMessage(), recordsConsumed, recordsProcessed, recordsFailed, e);
+            LOG.error("[WorkdayDataConversion] Record #{}: field mapping failed — {}",
+                    recordsConsumed, mappingEx.getMessage(), mappingEx);
+            String correlationId = safeMetaStr(root, "correlationId");
+            String groupId       = safeMetaStr(root, "groupId");
+            String eventType     = safeMetaStr(root, "eventType");
+            collect(buildErrorEnvelope(flattenedEventJson, "JSON_TO_XML_TRANSFORM_FAILURE",
+                    mappingEx.getMessage(), mappingEx, correlationId, groupId, eventType, null));
+            return;
+        }
 
+        // --- Emit one output row per coverage ----------------------------
+        for (WorkdayFieldMapper.MappedFields fields : allFields) {
             try {
-                // Best-effort metadata extraction for the error envelope.
-                // These may be null if the failure occurred before or during metadata extraction.
-                String correlationId = safeMetaStr(root, "correlationId");
-                String groupId       = safeMetaStr(root, "groupId");
-                String eventType     = safeMetaStr(root, "eventType");
-
-                ObjectNode exceptionNode = MAPPER.createObjectNode();
-                exceptionNode.put("error_code",    "JSON_TO_XML_TRANSFORM_FAILURE");
-                exceptionNode.put("error_message", e.getMessage());
-                exceptionNode.put("caused_by",     buildCausedByChain(e));
-                exceptionNode.put("stack_trace",   stackTrace(e));
-                if (correlationId != null) exceptionNode.put("correlationId", correlationId);
-                if (groupId       != null) exceptionNode.put("groupId",       groupId);
-                if (eventType     != null) exceptionNode.put("eventType",     eventType);
-                exceptionNode.put("timestamp", Instant.now().toString());
+                String soapXml = buildSoapXml(fields);
 
                 ObjectNode out = MAPPER.createObjectNode();
                 out.put("flattenedEvent",       flattenedEventJson);
-                out.put("exception",            exceptionNode.toString());
-                out.putNull("targetBentechPayload");
+                out.putNull("exception");
+                out.put("targetBentechPayload", soapXml);
+                out.put("targetBentech",        fields.targetBentech);
+                out.put("groupId",              fields.groupId);
+                out.put("eventType",            fields.eventType);
+                out.put("correlationId",        fields.correlationId);
 
-                return out.toString();
+                recordsProcessed++;
+                LOG.info("[WorkdayDataConversion] Emitted coverage: correlationId={}, workerId={}, benefitPlanId={} — consumed={}, processed={}, failed={}",
+                        fields.correlationId, fields.workerId, fields.benefitPlanId,
+                        recordsConsumed, recordsProcessed, recordsFailed);
 
-            } catch (Exception innerEx) {
-                LOG.error("[WorkdayDataConversion] Could not build error envelope for record #{}",
-                        recordsConsumed, innerEx);
-                return null;
+                collect(out.toString());
+
+            } catch (Exception e) {
+                recordsFailed++;
+                LOG.error("[WorkdayDataConversion] Record #{}: SOAP build failed for workerId={}, benefitPlanId={}",
+                        recordsConsumed, fields.workerId, fields.benefitPlanId, e);
+                collect(buildErrorEnvelope(flattenedEventJson, "JSON_TO_XML_TRANSFORM_FAILURE",
+                        e.getMessage(), e, fields.correlationId, fields.groupId, fields.eventType, fields.workerId));
             }
         }
     }
@@ -151,19 +148,16 @@ public class WorkdayEOIDataConversionUDF extends ScalarFunction {
            .append(escapeXml(f.messageVersion)).append("\">");
         xml.append("<bsvc:Evidence_of_Insurability_Data>");
 
-        // Worker Reference — type is always Employee_ID for this integration
         xml.append("<bsvc:Worker_Reference bsvc:Descriptor=\"string\">");
         xml.append("<bsvc:ID bsvc:type=\"Employee_ID\">")
            .append(escapeXml(f.workerId)).append("</bsvc:ID>");
         xml.append("</bsvc:Worker_Reference>");
 
-        // Benefit Plan Reference — type is always Benefit_Plan_ID for this integration
         xml.append("<bsvc:Benefit_Plan_Reference bsvc:Descriptor=\"string\">");
         xml.append("<bsvc:ID bsvc:type=\"Benefit_Plan_ID\">")
            .append(escapeXml(f.benefitPlanId)).append("</bsvc:ID>");
         xml.append("</bsvc:Benefit_Plan_Reference>");
 
-        // EOI decision fields — derived from underwritingDecisionCode via WorkdayFieldMapper
         xml.append("<bsvc:Approve_for_selected>").append(f.approveForSelected).append("</bsvc:Approve_for_selected>");
         xml.append("<bsvc:Deny_for_selected>").append(f.denyForSelected).append("</bsvc:Deny_for_selected>");
         xml.append("<bsvc:EOI_Approve_Or_Deny_Date>").append(escapeXml(f.eoiDecisionDate)).append("</bsvc:EOI_Approve_Or_Deny_Date>");
@@ -177,10 +171,46 @@ public class WorkdayEOIDataConversionUDF extends ScalarFunction {
     }
 
     // -------------------------------------------------------------------------
+    // Error envelope builder
+    // -------------------------------------------------------------------------
+
+    private String buildErrorEnvelope(String flattenedEventJson, String errorCode,
+                                      String errorMessage, Throwable cause,
+                                      String correlationId, String groupId,
+                                      String eventType, String workerId) {
+        try {
+            ObjectNode exceptionNode = MAPPER.createObjectNode();
+            exceptionNode.put("error_code",    errorCode);
+            exceptionNode.put("error_message", errorMessage);
+            if (cause != null) {
+                exceptionNode.put("caused_by",   buildCausedByChain(cause));
+                exceptionNode.put("stack_trace", stackTrace(cause));
+            }
+            if (correlationId != null) exceptionNode.put("correlationId", correlationId);
+            if (groupId       != null) exceptionNode.put("groupId",       groupId);
+            if (eventType     != null) exceptionNode.put("eventType",     eventType);
+            if (workerId      != null) exceptionNode.put("workerId",      workerId);
+            exceptionNode.put("timestamp", Instant.now().toString());
+
+            ObjectNode out = MAPPER.createObjectNode();
+            if (flattenedEventJson != null) out.put("flattenedEvent", flattenedEventJson);
+            else                            out.putNull("flattenedEvent");
+            out.put("exception",            exceptionNode.toString());
+            out.putNull("targetBentechPayload");
+
+            return out.toString();
+
+        } catch (Exception inner) {
+            // Last resort — return a minimal valid envelope
+            return "{\"exception\":\"{\\\"error_code\\\":\\\"ENVELOPE_BUILD_FAILURE\\\"}\","
+                 + "\"targetBentechPayload\":null}";
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Exception helpers
     // -------------------------------------------------------------------------
 
-    /** Builds a human-readable caused-by chain: "ExType: msg\nCaused by: ExType: msg\n..." */
     private static String buildCausedByChain(Throwable t) {
         StringBuilder sb = new StringBuilder();
         Throwable current = t;
@@ -194,7 +224,6 @@ public class WorkdayEOIDataConversionUDF extends ScalarFunction {
         return sb.toString();
     }
 
-    /** Returns the full stack trace as a string, identical to what appears in logs. */
     private static String stackTrace(Throwable t) {
         StringWriter sw = new StringWriter();
         t.printStackTrace(new PrintWriter(sw));
@@ -205,10 +234,6 @@ public class WorkdayEOIDataConversionUDF extends ScalarFunction {
     // Helpers
     // -------------------------------------------------------------------------
 
-    /**
-     * Best-effort extraction of a metadata string from eventMetaData for the error envelope.
-     * Returns null on any failure — never throws.
-     */
     private static String safeMetaStr(JsonNode root, String field) {
         try {
             JsonNode meta = WorkdayFieldMapper.typeUnwrap(root.path("eventMetaData"), WorkdayFieldMapper.NS_META);
@@ -218,7 +243,6 @@ public class WorkdayEOIDataConversionUDF extends ScalarFunction {
         }
     }
 
-    /** Escapes the five XML special characters. */
     private static String escapeXml(String s) {
         if (s == null) return "";
         return s.replace("&", "&amp;")

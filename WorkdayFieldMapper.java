@@ -3,34 +3,36 @@ package com.standardinsurance.eoi.flink.udf;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.MissingNode;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
- * Extracts and maps fields from the nested Avro-encoded EOI event JSON to the
- * flat values needed to build the Workday Put_Evidence_of_Insurability SOAP payload.
+ * Extracts and maps fields from the nested EOI event JSON to the values needed
+ * to build Workday Put_Evidence_of_Insurability SOAP payloads.
  *
  * Source → Target mappings
  * ─────────────────────────────────────────────────────────────────────────────
  * eventMetaData.messageVersion
  *   → SOAP bsvc:version attribute
  * eventMetaData.correlationId / groupId / targetBentech / eventType
- *   → output envelope fields
- * eventData.transmission.employer[0].employee[0].employeeIdentifier
+ *   → output envelope fields (shared across all coverages in the event)
+ * eventData.transmission.employer[i].employee[j].employeeIdentifier
  *   → Worker_Reference ID (bsvc:type="Employee_ID")
- * eventData.transmission.employer[0].employee[0].coverage[0].benefitPlanIdentifier
+ * eventData.transmission.employer[i].employee[j].coverage[k].benefitPlanIdentifier
  *   → Benefit_Plan_Reference ID (bsvc:type="Benefit_Plan_ID")
- * eventData.transmission.employer[0].employee[0].coverage[0]
+ * eventData.transmission.employer[i].employee[j].coverage[k]
  *     .underwritingStatus.underwritingDecisionCode
  *   → Approve_for_selected / Deny_for_selected (see translateDecisionCode)
- * eventData.transmission.employer[0].employee[0].coverage[0]
+ * eventData.transmission.employer[i].employee[j].coverage[k]
  *     .underwritingStatus.underwritingDecisionEffectiveDate
  *   → EOI_Approve_Or_Deny_Date
  *
- * Avro JSON encoding conventions handled here:
- *   Union string fields  : {"string": "value"}
- *   Union int fields     : {"int": 1}
- *   Named-type wrappers  : {"com.qualified.TypeName": { ... }}
- *   Array wrappers       : {"array": [ ... ]}
+ * One MappedFields is produced per employer/employee/coverage combination.
  *
- * Only the first employer / employee / coverage element is processed.
+ * Avro JSON encoding conventions handled here:
+ *   Union string fields  : {"string": "value"} or plain string
+ *   Named-type wrappers  : {"com.qualified.TypeName": { ... }} or unwrapped
+ *   Array wrappers       : {"array": [ ... ]} or plain JSON array
  */
 public class WorkdayFieldMapper {
 
@@ -39,7 +41,7 @@ public class WorkdayFieldMapper {
     static final String NS_TRANS     = "com.standardinsurance.eoi.Transmission";
     static final String NS_UW_STATUS = "com.standardinsurance.eoi.UnderwritingStatus";
 
-    /** Immutable result of a successful field extraction. */
+    /** Immutable result of a successful field extraction for one employer/employee/coverage combo. */
     public static final class MappedFields {
         public final String  messageVersion;
         public final String  correlationId;
@@ -71,62 +73,75 @@ public class WorkdayFieldMapper {
     }
 
     /**
-     * Extracts and maps all fields required for the Workday SOAP payload.
-     * Throws {@link IllegalArgumentException} with the full JSON path if a required field is absent.
+     * Iterates all employer → employee → coverage combinations in the event and
+     * returns one {@link MappedFields} per combination.
+     *
+     * Throws {@link IllegalArgumentException} with the full JSON path if any
+     * required field is absent or invalid.
      */
-    public static MappedFields map(JsonNode root) {
+    public static List<MappedFields> mapAll(JsonNode root) {
+        List<MappedFields> results = new ArrayList<>();
 
-        // --- Metadata --------------------------------------------------------
+        // --- Metadata (shared across all coverages in this event) --------
         JsonNode meta = typeUnwrap(root.path("eventMetaData"), NS_META);
-
         String messageVersion = requireStr(meta, "messageVersion", "eventMetaData.messageVersion");
         String correlationId  = requireStr(meta, "correlationId",  "eventMetaData.correlationId");
         String groupId        = requireStr(meta, "groupId",        "eventMetaData.groupId");
         String targetBentech  = requireStr(meta, "targetBentech",  "eventMetaData.targetBentech");
         String eventType      = requireStr(meta, "eventType",      "eventMetaData.eventType");
 
-        // --- Navigate to employee --------------------------------------------
+        // --- Navigate to employer array ----------------------------------
         JsonNode eventData    = typeUnwrap(root.path("eventData"), NS_DATA);
         JsonNode rawTrans     = requireField(eventData, "transmission", "eventData.transmission");
         JsonNode transmission = typeUnwrap(rawTrans, NS_TRANS);
 
-        JsonNode employerArr  = requireField(transmission, "employer",
-                "eventData.transmission.employer");
-        JsonNode employer     = firstElement(employerArr,
-                "eventData.transmission.employer");
+        JsonNode employerField = requireField(transmission, "employer", "eventData.transmission.employer");
+        JsonNode employers     = toArray(employerField, "eventData.transmission.employer");
 
-        JsonNode employeeArr  = requireField(employer, "employee",
-                "eventData.transmission.employer[0].employee");
-        JsonNode employee     = firstElement(employeeArr,
-                "eventData.transmission.employer[0].employee");
+        // --- Iterate employers → employees → coverages -------------------
+        for (int ei = 0; ei < employers.size(); ei++) {
+            JsonNode employer     = employers.get(ei);
+            String   employerPath = "employer[" + ei + "]";
 
-        String workerId = requireStr(employee, "employeeIdentifier",
-                "eventData.transmission.employer[0].employee[0].employeeIdentifier");
+            JsonNode employeeField = requireField(employer, "employee", employerPath + ".employee");
+            JsonNode employees     = toArray(employeeField, employerPath + ".employee");
 
-        // --- Navigate to coverage --------------------------------------------
-        JsonNode coverageArr = requireField(employee, "coverage",
-                "eventData.transmission.employer[0].employee[0].coverage");
-        JsonNode coverage    = firstElement(coverageArr,
-                "eventData.transmission.employer[0].employee[0].coverage");
+            for (int emi = 0; emi < employees.size(); emi++) {
+                JsonNode employee     = employees.get(emi);
+                String   employeePath = employerPath + ".employee[" + emi + "]";
 
-        String benefitPlanId = requireStr(coverage, "benefitPlanIdentifier",
-                "eventData.transmission.employer[0].employee[0].coverage[0].benefitPlanIdentifier");
+                String workerId = requireStr(employee, "employeeIdentifier",
+                        employeePath + ".employeeIdentifier");
 
-        // --- Underwriting status ---------------------------------------------
-        JsonNode rawUwStatus = requireField(coverage, "underwritingStatus",
-                "eventData.transmission.employer[0].employee[0].coverage[0].underwritingStatus");
-        JsonNode uwStatus = typeUnwrap(rawUwStatus, NS_UW_STATUS);
+                JsonNode coverageField = requireField(employee, "coverage", employeePath + ".coverage");
+                JsonNode coverages     = toArray(coverageField, employeePath + ".coverage");
 
-        String decisionCode = requireStr(uwStatus, "underwritingDecisionCode",
-                "eventData.transmission.employer[0].employee[0].coverage[0].underwritingStatus.underwritingDecisionCode");
-        boolean[] approveAndDeny = translateDecisionCode(decisionCode);
+                for (int ci = 0; ci < coverages.size(); ci++) {
+                    JsonNode coverage     = coverages.get(ci);
+                    String   coveragePath = employeePath + ".coverage[" + ci + "]";
 
-        String eoiDecisionDate = requireStr(uwStatus, "underwritingDecisionEffectiveDate",
-                "eventData.transmission.employer[0].employee[0].coverage[0].underwritingStatus.underwritingDecisionEffectiveDate");
+                    String benefitPlanId = requireStr(coverage, "benefitPlanIdentifier",
+                            coveragePath + ".benefitPlanIdentifier");
 
-        return new MappedFields(
-                messageVersion, correlationId, groupId, targetBentech, eventType,
-                workerId, benefitPlanId, approveAndDeny[0], approveAndDeny[1], eoiDecisionDate);
+                    JsonNode rawUwStatus = requireField(coverage, "underwritingStatus",
+                            coveragePath + ".underwritingStatus");
+                    JsonNode uwStatus = typeUnwrap(rawUwStatus, NS_UW_STATUS);
+
+                    String decisionCode = requireStr(uwStatus, "underwritingDecisionCode",
+                            coveragePath + ".underwritingStatus.underwritingDecisionCode");
+                    boolean[] approveAndDeny = translateDecisionCode(decisionCode);
+
+                    String eoiDecisionDate = requireStr(uwStatus, "underwritingDecisionEffectiveDate",
+                            coveragePath + ".underwritingStatus.underwritingDecisionEffectiveDate");
+
+                    results.add(new MappedFields(
+                            messageVersion, correlationId, groupId, targetBentech, eventType,
+                            workerId, benefitPlanId, approveAndDeny[0], approveAndDeny[1], eoiDecisionDate));
+                }
+            }
+        }
+
+        return results;
     }
 
     /**
@@ -168,10 +183,10 @@ public class WorkdayFieldMapper {
     }
 
     /**
-     * Returns the first element from an Avro array node {"array": [...]} or a plain JSON array.
+     * Resolves an Avro array wrapper {"array": [...]} or a plain JSON array.
      * Throws {@link IllegalArgumentException} if absent or empty.
      */
-    static JsonNode firstElement(JsonNode arrayWrapper, String path) {
+    static JsonNode toArray(JsonNode arrayWrapper, String path) {
         if (arrayWrapper == null || arrayWrapper.isMissingNode() || arrayWrapper.isNull()) {
             throw new IllegalArgumentException("Missing array at '" + path + "'");
         }
@@ -179,7 +194,7 @@ public class WorkdayFieldMapper {
         if (!arr.isArray() || arr.size() == 0) {
             throw new IllegalArgumentException("Empty or missing array at '" + path + "'");
         }
-        return arr.get(0);
+        return arr;
     }
 
     /**
