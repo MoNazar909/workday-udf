@@ -158,14 +158,12 @@ public class WorkdayFieldMapper {
             throw new IllegalArgumentException(
                 "underwritingDecisionCode is null — expected 'Approved' or 'Denied'");
         }
-        switch (code.trim()) {
-            case "Approved": return new boolean[]{true, false};
-            case "Denied":   return new boolean[]{false, true};
-            default:
-                throw new IllegalArgumentException(
-                    "Unrecognised underwritingDecisionCode: '" + code
-                    + "' — expected 'Approved' or 'Denied'");
-        }
+        String normalized = code.trim();
+        if (normalized.equalsIgnoreCase("Approved")) return new boolean[]{true, false};
+        if (normalized.equalsIgnoreCase("Denied"))   return new boolean[]{false, true};
+        throw new IllegalArgumentException(
+            "Unrecognised underwritingDecisionCode: '" + code
+            + "' — expected 'Approved' or 'Denied'");
     }
 
     // -------------------------------------------------------------------------
