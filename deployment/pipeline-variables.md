@@ -8,7 +8,7 @@ Where to find each variable and what each SQL file is for.
 
 | Variable | Where to get it |
 |---|---|
-| `CONFLUENT_API_KEY` / `CONFLUENT_API_SECRET` | Confluent Cloud console → **API Keys** — create a Cloud API key scoped to the service account that will run the pipeline. The SA must have the **FlinkDeveloper** role assigned at the environment level (needed to create, delete, and manage Flink statements and artifacts). |
+| `CONFLUENT_API_KEY` / `CONFLUENT_API_SECRET` | Confluent Cloud console → top-level **API Keys** (at the org level, not inside an environment or cluster) → **Add API Key** → select the service account → choose **Global** scope. The SA must have the following roles and ACLs: **FlinkAdmin** and **FlinkDeveloper** at the environment level (for artifact management and statement execution); **DeveloperRead/Write** ACLs on the Kafka topics, consumer groups, transactional IDs, and schema subjects that the Flink statements access — see the old SA's access list as a reference. A Flink region-scoped or Cluster-scoped key will not work — it must be **Global**. |
 | `CONFLUENT_ORG_ID` | Confluent Cloud console → top-right menu → **Organization Settings** — the Organisation ID is shown on that page |
 | `CONFLUENT_ENVIRONMENT_ID` | Confluent Cloud console → **Environments** → click the environment → the ID (e.g. `env-abc123`) is in the URL |
 | `CONFLUENT_COMPUTE_POOL_ID` | Confluent Cloud console → **Flink** → **Compute Pools** → click the pool → ID is shown on the detail page (e.g. `lfcp-abc123`) |

@@ -57,7 +57,7 @@ For CI/CD, inject these as pipeline secrets/environment variables. The scripts a
 
 | Variable | Description |
 |---|---|
-| `CONFLUENT_API_KEY` | Cloud API key for the service account |
+| `CONFLUENT_API_KEY` | **Global**-scoped Cloud API key for the service account (must be Global — Flink region or Cluster scoped keys will not work) |
 | `CONFLUENT_API_SECRET` | Secret for the API key |
 | `CONFLUENT_ORG_ID` | Confluent organisation ID |
 | `CONFLUENT_ENVIRONMENT_ID` | Confluent environment ID (e.g. `env-abc123`) |
@@ -152,7 +152,7 @@ POST <FLINK_REST_ENDPOINT>/sql/v1/organizations/<CONFLUENT_ORG_ID>/environments/
 {
   "name": "drop-function-<timestamp>",
   "spec": {
-    "statement": "DROP FUNCTION IF EXISTS workdayeoidataconversion;",
+    "statement": "DROP FUNCTION IF EXISTS `<CONFLUENT_FLINK_CATALOG>`.`<CONFLUENT_FLINK_DATABASE>`.workdayeoidataconversion;",
     "compute_pool_id": "<CONFLUENT_COMPUTE_POOL_ID>",
     "properties": {
       "sql.current-catalog": "<CONFLUENT_FLINK_CATALOG>",
@@ -161,6 +161,7 @@ POST <FLINK_REST_ENDPOINT>/sql/v1/organizations/<CONFLUENT_ORG_ID>/environments/
   }
 }
 ```
+The catalog and database are embedded as fully qualified identifiers directly in the SQL — Confluent Cloud's Flink API only accepts one statement per request so `USE CATALOG`/`USE DATABASE` cannot be prepended.
 
 ---
 
@@ -176,7 +177,7 @@ POST <FLINK_REST_ENDPOINT>/sql/v1/organizations/<CONFLUENT_ORG_ID>/environments/
 {
   "name": "create-function-<timestamp>",
   "spec": {
-    "statement": "CREATE FUNCTION IF NOT EXISTS workdayeoidataconversion AS '...' LANGUAGE JAVA USING JAR 'confluent-artifact://<ARTIFACT_ID>';",
+    "statement": "CREATE FUNCTION IF NOT EXISTS `<CONFLUENT_FLINK_CATALOG>`.`<CONFLUENT_FLINK_DATABASE>`.workdayeoidataconversion AS '<UDF_CLASS_NAME>' LANGUAGE JAVA USING JAR 'confluent-artifact://<ARTIFACT_ID>';",
     "compute_pool_id": "<CONFLUENT_COMPUTE_POOL_ID>",
     "properties": {
       "sql.current-catalog": "<CONFLUENT_FLINK_CATALOG>",
@@ -233,7 +234,7 @@ POST <FLINK_REST_ENDPOINT>/sql/v1/organizations/<CONFLUENT_ORG_ID>/environments/
 
 ## Important behaviours to know
 
-**Artifact ID is dynamic.** Confluent assigns a new artifact ID on every upload. Script `01` captures it from the CLI output and writes it to `.artifact_id`. Script `03` reads it back to fill the `{{ARTIFACT_ID}}` placeholder in `create_function.sql`. The `.artifact_id` file is gitignored.
+**Artifact ID is dynamic.** Confluent assigns a new artifact ID on every upload. Script `01` captures it from the REST API response and writes it to `.artifact_id`. Script `03` reads it back to fill the `{{ARTIFACT_ID}}` placeholder in `create_function.sql`. The `.artifact_id` file is gitignored.
 
 **Deletion propagation delay.** After deleting the Flink statement, Confluent takes a variable amount of time to fully remove it. The polling loop in script `05` exists to handle this — do not remove it or replace it with a fixed sleep.
 
@@ -243,9 +244,15 @@ POST <FLINK_REST_ENDPOINT>/sql/v1/organizations/<CONFLUENT_ORG_ID>/environments/
 
 **DDL statements use timestamp-suffixed names.** Scripts `02` and `03` append `$(date +%s)` to the statement name (e.g. `drop-function-1781566174`) so re-runs never collide with a previous statement of the same name.
 
+**Fully qualified SQL identifiers.** The Confluent Cloud Flink REST API only accepts one SQL statement per request — `USE CATALOG` and `USE DATABASE` cannot be prepended. Instead, `{{CATALOG}}` and `{{DATABASE}}` placeholders in the SQL files are substituted at deploy time so every table and function reference is fully qualified (e.g. `` `default`.`cluster_0`.`topic-name` ``).
+
+**API key must be Global scope.** The artifact upload API (`api.confluent.cloud`) requires a Global Cloud API key. Flink region-scoped or Cluster-scoped keys return HTTP 401 on that endpoint. The same Global key also works for the Flink statement API. The SA additionally needs Kafka cluster ACLs (DeveloperRead/Write on topics, consumer groups, and transactional IDs) so Flink can resolve the Kafka cluster as a database — see `pipeline-variables.md` for details.
+
 ---
 
 ## Reference
 
 - `deployment/pipeline-variables.md` — where to find each variable, SA permissions required
 - `deployment/local-testing.md` — how to run the scripts manually for testing
+- [Confluent Cloud — Create a Flink UDF](https://docs.confluent.io/cloud/current/flink/how-to-guides/create-udf.html)
+- [Confluent Cloud — Create a Flink UDF (REST API)](https://docs.confluent.io/cloud/current/flink/how-to-guides/create-udf.html?category=rest-api#implement-a-user-defined-table-function-java-only)

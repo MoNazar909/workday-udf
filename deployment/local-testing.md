@@ -36,6 +36,8 @@ Open `deployment/config.env` and fill in all the values.
 See `deployment/pipeline-variables.md` for where to find each value in the Confluent Cloud console.
 The scripts source this file automatically — no manual exports needed.
 
+> **API key scope:** `CONFLUENT_API_KEY` must be a **Global**-scoped Cloud API key (created at the org level, not inside an environment or cluster). Flink region or Cluster scoped keys will fail on the artifact upload step with HTTP 401. See `pipeline-variables.md` for the required SA roles and Kafka ACLs.
+
 **Step 2 — Build the JAR:**
 
 ```bash
