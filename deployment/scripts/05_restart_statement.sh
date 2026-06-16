@@ -1,32 +1,37 @@
 #!/bin/bash
 set -e
 source deployment/config.env
+source deployment/scripts/lib.sh
 
-echo "==> Waiting for statement '$FLINK_STATEMENT_NAME' to be fully deleted..."
-for i in {1..24}; do
-  EXISTING=$(confluent flink statement list \
-    --cloud "${CONFLUENT_CLOUD_PROVIDER,,}" \
-    --region "${CONFLUENT_CLOUD_REGION,,}" \
-    --environment "$CONFLUENT_ENVIRONMENT_ID" 2>/dev/null | grep "$FLINK_STATEMENT_NAME" || true)
-  if [ -z "$EXISTING" ]; then
-    echo "Statement confirmed deleted."
-    break
-  fi
-  if [ "$i" -eq 24 ]; then
-    echo "ERROR: Statement still exists after 2 minutes. Aborting."
-    exit 1
-  fi
-  echo "  Still exists, retrying in 5s... ($i/24)"
-  sleep 5
-done
+wait_for_deletion "$FLINK_STATEMENT_NAME"
 
 echo "==> Restarting Flink statement: $FLINK_STATEMENT_NAME..."
 
-confluent flink statement create \
-  "$FLINK_STATEMENT_NAME" \
-  --sql "$(cat deployment/sql/transform_workday.sql)" \
-  --compute-pool "$CONFLUENT_COMPUTE_POOL_ID" \
-  --environment "$CONFLUENT_ENVIRONMENT_ID" \
-  --database "$CONFLUENT_FLINK_DATABASE" \
+SQL=$(sed \
+  -e "s|{{CATALOG}}|${CONFLUENT_FLINK_CATALOG}|g" \
+  -e "s|{{DATABASE}}|${CONFLUENT_FLINK_DATABASE}|g" \
+  deployment/sql/transform_workday.sql)
+
+BODY=$(jq -n \
+  --arg name    "$FLINK_STATEMENT_NAME" \
+  --arg sql     "$SQL" \
+  --arg pool    "$CONFLUENT_COMPUTE_POOL_ID" \
+  --arg catalog "$CONFLUENT_FLINK_CATALOG" \
+  --arg db      "$CONFLUENT_FLINK_DATABASE" \
+  '{
+    name: $name,
+    spec: {
+      statement: $sql,
+      compute_pool_id: $pool,
+      properties: {
+        "sql.current-catalog":  $catalog,
+        "sql.current-database": $db
+      }
+    }
+  }')
+
+rest_call POST "$FLINK_API_BASE/statements" \
+  -H "Content-Type: application/json" \
+  -d "$BODY" > /dev/null
 
 echo "Statement restarted."

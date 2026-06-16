@@ -1,1 +1,1 @@
-DROP FUNCTION IF EXISTS workdayeoidataconversion;
+DROP FUNCTION IF EXISTS `{{CATALOG}}`.`{{DATABASE}}`.workdayeoidataconversion;

@@ -8,7 +8,7 @@ EXECUTE STATEMENT SET
 BEGIN
 
   -- Success path: UDF returned a result with no exception
-  INSERT INTO `standard-eda-bentechdata-workday`
+  INSERT INTO `{{CATALOG}}`.`{{DATABASE}}`.`standard-eda-bentechdata-workday`
   (kafka_key, flattenedEvent, exception, targetBentechPayload, targetBentech, groupId, eventType, correlationId)
   SELECT
     src.kafka_key,
@@ -19,13 +19,13 @@ BEGIN
     src.groupId,
     src.eventType,
     src.correlationId
-  FROM `standard-eda-bentechdata-flink-workday` src
-  CROSS JOIN UNNEST(workdayeoidataconversion(src.flattenedEvent)) AS T(conversion_result)
+  FROM `{{CATALOG}}`.`{{DATABASE}}`.`standard-eda-bentechdata-flink-workday` src
+  CROSS JOIN UNNEST(`{{CATALOG}}`.`{{DATABASE}}`.workdayeoidataconversion(src.flattenedEvent)) AS T(conversion_result)
   WHERE JSON_VALUE(T.conversion_result, '$.exception') IS NULL
     AND JSON_VALUE(T.conversion_result, '$.targetBentechPayload') IS NOT NULL;
 
   -- DLQ path: UDF returned an exception or null payload
-  INSERT INTO `standard-eda-bentechdata-flink-workday-dlq`
+  INSERT INTO `{{CATALOG}}`.`{{DATABASE}}`.`standard-eda-bentechdata-flink-workday-dlq`
   (kafka_key, flattenedEvent, exception, targetBentech, groupId, eventType, correlationId)
   SELECT
     src.kafka_key,
@@ -35,8 +35,8 @@ BEGIN
     src.groupId,
     src.eventType,
     src.correlationId
-  FROM `standard-eda-bentechdata-flink-workday` src
-  CROSS JOIN UNNEST(workdayeoidataconversion(src.flattenedEvent)) AS T(conversion_result)
+  FROM `{{CATALOG}}`.`{{DATABASE}}`.`standard-eda-bentechdata-flink-workday` src
+  CROSS JOIN UNNEST(`{{CATALOG}}`.`{{DATABASE}}`.workdayeoidataconversion(src.flattenedEvent)) AS T(conversion_result)
   WHERE JSON_VALUE(T.conversion_result, '$.exception') IS NOT NULL
      OR JSON_VALUE(T.conversion_result, '$.targetBentechPayload') IS NULL;
 

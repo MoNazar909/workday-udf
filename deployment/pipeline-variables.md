@@ -9,12 +9,16 @@ Where to find each variable and what each SQL file is for.
 | Variable | Where to get it |
 |---|---|
 | `CONFLUENT_API_KEY` / `CONFLUENT_API_SECRET` | Confluent Cloud console → **API Keys** — create a Cloud API key scoped to the service account that will run the pipeline. The SA must have the **FlinkDeveloper** role assigned at the environment level (needed to create, delete, and manage Flink statements and artifacts). |
+| `CONFLUENT_ORG_ID` | Confluent Cloud console → top-right menu → **Organization Settings** — the Organisation ID is shown on that page |
 | `CONFLUENT_ENVIRONMENT_ID` | Confluent Cloud console → **Environments** → click the environment → the ID (e.g. `env-abc123`) is in the URL |
 | `CONFLUENT_COMPUTE_POOL_ID` | Confluent Cloud console → **Flink** → **Compute Pools** → click the pool → ID is shown on the detail page (e.g. `lfcp-abc123`) |
 | `CONFLUENT_CLOUD_PROVIDER` | Same compute pool detail page — shown as the cloud provider (e.g. `aws`) |
 | `CONFLUENT_CLOUD_REGION` | Same compute pool detail page — shown as the region (e.g. `us-east-2`) |
+| `FLINK_REST_ENDPOINT` | Confluent Cloud console → **Flink** → **Compute Pools** → click the pool → shown as the **Flink REST endpoint** (e.g. `https://flink.us-east-2.aws.confluent.cloud`). Use the private endpoint here when deploying inside a private network. |
+| `CONFLUENT_FLINK_CATALOG` | The display name of your Confluent environment as it appears in the Flink SQL workspace (e.g. `default`). Visible in Confluent Cloud console → **Flink** → **SQL Workspace** → the catalog dropdown at the top. |
 | `CONFLUENT_FLINK_DATABASE` | The name of the Kafka cluster the Flink statements run against — visible in **Flink** → **SQL Workspace** as the selected database |
-| `UDF_ARTIFACT_NAME` | A name you choose — this is what the artifact will be called in Confluent Cloud (e.g. `workday-udf`). Use the same name on every deploy so artifacts are grouped together |
+| `UDF_ARTIFACT_NAME` | A name you choose — this is what the artifact will be called in Confluent Cloud (e.g. `workday-udf`). Use the same name on every deploy so artifacts are grouped together. |
+| `UDF_CLASS_NAME` | The fully-qualified Java class name of the UDF entry point. Found in the Java source file — it is the class that implements `ScalarFunction`. Example: `com.standardinsurance.eoi.flink.udf.WorkdayEOIDataConversionUDF` |
 | `FLINK_STATEMENT_NAME` | Confluent Cloud console → **Flink** → **Statements** — the name shown next to the running statement that calls `workdayeoidataconversion` |
 
 ---
