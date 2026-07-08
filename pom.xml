@@ -4,15 +4,17 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
-    <groupId>com.standardinsurance.eoi</groupId>
+    <groupId>com.standard.eoi</groupId>
     <artifactId>workday-data-conversion-udf</artifactId>
     <version>1.0.0</version>
     <packaging>jar</packaging>
 
     <properties>
-        <maven.compiler.source>17</maven.compiler.source>
-        <maven.compiler.target>17</maven.compiler.target>
-        <flink.version>1.19.0</flink.version>
+        <maven.compiler.source>21</maven.compiler.source>
+        <maven.compiler.target>21</maven.compiler.target>
+        <flink.version>2.1.0</flink.version>
+        <jackson.version>2.15.2</jackson.version>
+        <log4j.version>2.20.0</log4j.version>
     </properties>
 
     <dependencies>
@@ -31,11 +33,11 @@
             <version>2.15.2</version>
         </dependency>
 
-        <!-- SLF4J — provided by Flink runtime -->
+        <!-- Log4j2 API — provided by Flink runtime -->
         <dependency>
-            <groupId>org.slf4j</groupId>
-            <artifactId>slf4j-api</artifactId>
-            <version>1.7.36</version>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-api</artifactId>
+            <version>${log4j.version}</version>
             <scope>provided</scope>
         </dependency>
     </dependencies>
@@ -69,7 +71,7 @@
                             </filters>
                             <transformers>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
-                                    <mainClass>com.standardinsurance.eoi.flink.udf.WorkdayEOIDataConversionUDF</mainClass>
+                                    <mainClass>com.standard.eoi.flink.udf.WorkdayEOIDataConversionUDF</mainClass>
                                 </transformer>
                             </transformers>
                         </configuration>
